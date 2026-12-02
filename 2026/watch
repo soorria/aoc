@@ -1,0 +1,10 @@
+#!/bin/sh
+
+day="$1"
+
+cd "$day"
+
+# pass the rest of the arguments to the script
+shift
+
+bun --watch main.ts "$@"

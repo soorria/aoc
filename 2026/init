@@ -1,0 +1,10 @@
+#!/bin/sh
+
+dest="$1"
+
+cp -R "./template" "$dest"
+
+if [ "$2" = "-w" ]; then
+  shift 2
+  ./watch "$dest" "$@"
+fi
