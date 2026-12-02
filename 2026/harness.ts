@@ -1,4 +1,4 @@
-import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { BunServices } from "@effect/platform-bun";
 import {
   Cause,
   Console,
@@ -9,6 +9,7 @@ import {
   FileSystem,
   Predicate,
   Path,
+  Runtime,
 } from "effect";
 import { Argument, CliError, Command } from "effect/cli";
 
@@ -44,10 +45,69 @@ const readInput = Effect.fn("readInput")(function* (dir: string, file: string) {
       ),
     );
 
-  if (text.trim() === "") {
-    yield* Console.warn(`warning: ${filePath} is empty`);
+  return { path: filePath, text: text.trimEnd() };
+});
+
+type NamedInput = { readonly label: string; readonly text: string };
+
+/** Reads a required input file, warning if it's empty. */
+const loadFile = Effect.fn("loadFile")(function* (
+  dir: string,
+  which: "sample" | "input",
+) {
+  const file = yield* readInput(dir, which);
+  if (file.text.trim() === "") {
+    yield* Console.warn(`warning: ${file.path} is empty`);
   }
-  return text.trimEnd();
+  return { label: which, text: file.text };
+});
+
+/**
+ * Loads the inputs the command line selected, in this order: the `sample`
+ * file, named samples, then `input`.
+ *
+ * - `sample` selects the `sample` file and every named sample. With named
+ *   samples, a missing or empty `sample` file is skipped instead of failing.
+ * - `sample:<name>` selects just that named sample.
+ * - `input` selects the input file, which is also the default when no input
+ *   is selected.
+ */
+const loadInputs = Effect.fn("loadInputs")(function* (
+  dir: string,
+  selection: ReadonlyArray<string>,
+  samples: Readonly<Record<string, string>>,
+) {
+  const named = Object.entries(samples);
+  const allSamples = selection.includes("sample");
+  const pickedNamed = named.filter(
+    ([name]) => allSamples || selection.includes(`sample:${name}`),
+  );
+  const wantInput =
+    selection.includes("input") || (!allSamples && pickedNamed.length === 0);
+
+  const inputs: Array<NamedInput> = [];
+
+  if (allSamples && named.length === 0) {
+    inputs.push(yield* loadFile(dir, "sample"));
+  } else if (allSamples) {
+    const file = yield* readInput(dir, "sample").pipe(
+      Effect.catchTag("InputNotFound", () => Effect.succeed({ text: "" })),
+    );
+    if (file.text.trim() !== "") {
+      inputs.push({ label: "sample", text: file.text });
+    }
+  }
+
+  for (const [name, text] of pickedNamed) {
+    // Drop the newline straight after an opening backtick: `\n1\n2\n` -> "1\n2"
+    inputs.push({
+      label: `sample:${name}`,
+      text: text.replace(/^\n/, "").trimEnd(),
+    });
+  }
+
+  if (wantInput) inputs.push(yield* loadFile(dir, "input"));
+  return inputs;
 });
 
 /**
@@ -105,47 +165,75 @@ const reportFailure = (cause: Cause.Cause<unknown>) => {
 };
 
 /**
+ * BunRuntime.runMain without its SIGINT/SIGTERM listeners.
+ *
+ * runMain catches Ctrl+C to interrupt the program gracefully, but a listener
+ * only runs when the event loop gets a turn, so Ctrl+C was ignored while a
+ * part was in a busy loop, which is most slow AoC solutions. With no listener,
+ * Ctrl+C kills the process straight away, at the cost of skipping finalizers
+ * (Effect.ensuring, scoped resources), which these scripts don't rely on.
+ */
+const runMain = Runtime.makeRunMain(({ fiber, teardown }) => {
+  fiber.addObserver((exit) => {
+    teardown(exit, (code) => {
+      if (code !== 0) process.exit(code);
+    });
+  });
+});
+
+/**
  * Runs a day's solutions from the command line.
  *
  * Usage: bun main.ts [1] [2] [sample] [input], in any order
  *
  * Each part runs even if the other fails, and the process exits non-zero if
  * anything failed.
+ *
+ * Pass `samples` to run more examples in sample mode, alongside the `sample`
+ * file:
+ *
+ *   runDay(import.meta.dir, { part1, part2 }, {
+ *     samples: { "part 2 example": `
+ *   1
+ *   2
+ *   ` },
+ *   });
  */
 export const runDay = (
   dir: string,
   parts: { part1: Part; part2: Part },
+  options: { samples?: Readonly<Record<string, string>> } = {},
 ) => {
+  const samples = options.samples ?? {};
+  const choices = [
+    "1",
+    "2",
+    "sample",
+    "input",
+    ...Object.keys(samples).map((name) => `sample:${name}`),
+  ];
+
   const command = Command.make(
     "aoc",
     {
-      selection: Argument.Literals("1|2|sample|input", [
-        "1",
-        "2",
-        "sample",
-        "input",
-      ]).pipe(
+      selection: Argument.Literals("1|2|sample|input", choices).pipe(
         Argument.withDescription(
-          "Parts and input files to run, in any order (default: both parts on input)",
+          "Parts and inputs to run, in any order (default: both parts on input). sample runs every sample; sample:<name> runs one named sample",
         ),
         Argument.variadic(),
       ),
     },
     Effect.fn("runDay")(function* ({ selection }) {
-      const pick = <const T extends (typeof selection)[number]>(
-        all: ReadonlyArray<T>,
-        fallback: ReadonlyArray<T>,
-      ) => {
-        const chosen = all.filter((x) => selection.includes(x));
-        return chosen.length > 0 ? chosen : fallback;
-      };
-      const selectedParts = pick(["1", "2"], ["1", "2"]);
-      const selectedInputs = pick(["sample", "input"], ["input"]);
+      const chosenParts = (["1", "2"] as const).filter((n) =>
+        selection.includes(n),
+      );
+      const selectedParts =
+        chosenParts.length > 0 ? chosenParts : (["1", "2"] as const);
+
+      const inputs = yield* loadInputs(dir, selection, samples);
 
       const failed: Array<string> = [];
-      for (const input of selectedInputs) {
-        const text = yield* readInput(dir, input);
-
+      for (const { label: input, text } of inputs) {
         for (const n of selectedParts) {
           const solve = n === "1" ? parts.part1(text) : parts.part2(text);
           // Effect.exit turns errors and defects into a value, so one broken
@@ -175,6 +263,6 @@ export const runDay = (
     Effect.tapCause(reportFailure),
     Effect.provide(BunServices.layer),
     // reportFailure has already printed anything worth printing.
-    BunRuntime.runMain({ disableErrorReporting: true }),
+    runMain({ disableErrorReporting: true }),
   );
 };
