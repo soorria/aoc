@@ -8,5 +8,9 @@
   "devDependencies": {
     "@types/bun": "latest",
     "typescript": "^5.0.0"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "^4.1.7",
+    "effect": "^4.1.7"
   }
 }
