@@ -3,6 +3,7 @@
 dest="$1"
 
 cp -R "./template" "$dest"
+touch "$dest/input"
 
 if [ "$2" = "-w" ]; then
   shift 2
